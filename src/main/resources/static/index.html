@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Message Feed (Auth0 + PKCE)</title>
+    <style>
+        body { font-family: Arial; padding: 20px; max-width: 600px; margin: auto; }
+        button { padding: 10px 15px; margin: 5px; cursor: pointer; }
+        #messages { margin-top: 20px; }
+        .msg { background: #f4f4f4; padding: 10px; border-radius: 6px; margin-bottom: 10px; }
+        .header { display: flex; justify-content: space-between; align-items: center; }
+    </style>
+</head>
+<body>
+
+<div class="header">
+    <h2>Message Feed</h2>
+
+    <div>
+        <button onclick="login()">Login</button>
+        <button onclick="logout()">Logout</button>
+    </div>
+</div>
+
+<p id="status"></p>
+
+<input id="messageInput" type="text" placeholder="Escribe un mensaje" style="width: 80%;" />
+<button onclick="sendMessage()">Enviar</button>
+
+<div id="messages"></div>
+
+<script>
+    /* ==========================================
+       CONFIG AUTH0
+    ========================================== */
+
+    const AUTH0_DOMAIN = "dev-qa7ztfoy768m0gs5.us.auth0.com"; // e.g. dev-xxxxx.us.auth0.com
+    const CLIENT_ID = "tZMeDwGAhVRieETUMEQWpOAGOGk13fpf";
+    const AUDIENCE = "https://message-feed.example.com";
+    const REDIRECT_URI = window.location.origin + "/index.html";
+
+    /* ==========================================
+       HELPERS PKCE
+    ========================================== */
+    function base64UrlEncode(arrayBuffer) {
+        return btoa(String.fromCharCode(...new Uint8Array(arrayBuffer)))
+            .replace(/\+/g, '-')
+            .replace(/\//g, '_')
+            .replace(/=+$/, '');
+    }
+
+    async function sha256(plain) {
+        const encoder = new TextEncoder();
+        const data = encoder.encode(plain);
+        return crypto.subtle.digest("SHA-256", data);
+    }
+
+    function randomString(length = 64) {
+        const array = new Uint8Array(length);
+        crypto.getRandomValues(array);
+        return Array.from(array, x => ('0' + x.toString(16)).slice(-2)).join('').substring(0, length);
+    }
+
+    /* ==========================================
+       LOGIN (AUTH0 + PKCE)
+    ========================================== */
+    async function login() {
+        const codeVerifier = randomString(64);
+        sessionStorage.setItem("pkce_verifier", codeVerifier);
+
+        const hashed = await sha256(codeVerifier);
+        const codeChallenge = base64UrlEncode(hashed);
+
+        const params = new URLSearchParams({
+            response_type: "code",
+            client_id: CLIENT_ID,
+            redirect_uri: REDIRECT_URI,
+            code_challenge_method: "S256",
+            code_challenge: codeChallenge,
+            audience: AUDIENCE,
+            scope: "openid profile email"
+        });
+
+        window.location = `https://${AUTH0_DOMAIN}/authorize?${params.toString()}`;
+    }
+
+    /* ==========================================
+       CALLBACK HANDLER
+    ========================================== */
+    async function handleCallback() {
+        if (!window.location.search.includes("code=")) return;
+
+        const params = new URLSearchParams(window.location.search);
+        const code = params.get("code");
+        const codeVerifier = sessionStorage.getItem("pkce_verifier");
+
+        const tokenRes = await fetch(`https://${AUTH0_DOMAIN}/oauth/token`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                grant_type: "authorization_code",
+                client_id: CLIENT_ID,
+                code_verifier: codeVerifier,
+                code: code,
+                redirect_uri: REDIRECT_URI
+            })
+        });
+
+        const tokenJson = await tokenRes.json();
+        if (tokenJson.access_token) {
+            sessionStorage.setItem("access_token", tokenJson.access_token);
+            document.getElementById("status").textContent = "Login exitoso.";
+        } else {
+            document.getElementById("status").textContent = "Error en login.";
+        }
+
+        // limpiar URL
+        window.history.replaceState({}, document.title, "/");
+    }
+
+    /* ==========================================
+       LOGOUT
+    ========================================== */
+    function logout() {
+        sessionStorage.removeItem("access_token");
+        sessionStorage.removeItem("pkce_verifier");
+        document.getElementById("status").textContent = "Sesión cerrada.";
+
+        window.location = `https://${AUTH0_DOMAIN}/v2/logout?client_id=${CLIENT_ID}&returnTo=${window.location.origin}`;
+    }
+
+    /* ==========================================
+       API FETCH (agrega Authorization: Bearer <token>)
+    ========================================== */
+    async function apiFetch(url, options = {}) {
+        const token = sessionStorage.getItem("access_token");
+        if (!token) {
+            document.getElementById("status").textContent = "No autenticado.";
+            return { unauthorized: true };
+        }
+
+        if (!options.headers) options.headers = {};
+        options.headers["Authorization"] = "Bearer " + token;
+
+        return fetch(url, options);
+    }
+
+    /* ==========================================
+       ENVIAR MENSAJE
+    ========================================== */
+    async function sendMessage() {
+        const text = document.getElementById("messageInput").value;
+        if (!text) return;
+
+        const res = await apiFetch("/api/messages", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message: text })
+        });
+
+        if (res.ok) {
+            document.getElementById("messageInput").value = "";
+            loadMessages();
+        } else {
+            document.getElementById("status").textContent =
+                "Error enviando mensaje (¿token inválido o expirado?)";
+        }
+    }
+
+    /* ==========================================
+       CARGAR MENSAJES
+    ========================================== */
+    async function loadMessages() {
+        const res = await apiFetch("/api/messages");
+        if (res.unauthorized) return;
+
+        if (!res.ok) {
+            document.getElementById("status").textContent =
+                "Error cargando mensajes.";
+            return;
+        }
+
+        const data = await res.json();
+        let html = "";
+        data.forEach(m => {
+            html += `
+            <div class="msg">
+                <strong>${m.message}</strong><br>
+                IP: ${m.clientIp}<br>
+                ${new Date(m.timestamp).toLocaleString()}
+            </div>
+        `;
+        });
+        document.getElementById("messages").innerHTML = html;
+    }
+
+    /* ==========================================
+       INIT PAGE
+    ========================================== */
+    window.onload = async () => {
+        await handleCallback(); // si viene de Auth0
+        loadMessages();         // si ya tengo token
+    };
+</script>
+
+</body>
+</html>
